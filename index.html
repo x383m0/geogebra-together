@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GeoGebra Together</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { display: flex; flex-direction: column; font: 14px/1.3 system-ui, sans-serif; color: #222; }
+  header { height: 46px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 12px;
+           border-bottom: 1px solid #ddd; background: #f7f7f9; }
+  header strong { font-size: 15px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #c33; }
+  .dot.on { background: #2a8a2a; }
+  .spacer { flex: 1; }
+  code { background: #ececf1; padding: 2px 6px; border-radius: 4px; }
+  button { font: inherit; padding: 5px 10px; border: 1px solid #bbb; border-radius: 6px; background: #fff; cursor: pointer; }
+  button:hover { background: #f0f0f5; }
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #333; color: #fff;
+           padding: 8px 14px; border-radius: 6px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  #toast.show { opacity: .92; }
+  #ggb { flex: 1; min-height: 0; }
+</style>
+<script src="https://www.geogebra.org/apps/deployggb.js"></script>
+</head>
+<body>
+<header>
+  <strong>GeoGebra Together</strong>
+  <span class="dot" id="dot"></span>
+  <span id="status">Connecting…</span>
+  <span id="peers"></span>
+  <span class="spacer"></span>
+  <span>Room <code id="room"></code></span>
+  <button id="copy">Copy invite link</button>
+  <button id="push" title="Send my current construction to everyone in the room">Push my version</button>
+</header>
+<div id="ggb"></div>
+<div id="toast"></div>
+
+<script>
+(() => {
+  // ---------- Room from the URL (?room=abc), created if missing ----------
+  const params = new URLSearchParams(location.search);
+  let room = (params.get('room') || '').replace(/[^\w-]/g, '').slice(0, 64);
+  if (!room) {
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    room = Array.from(bytes, (b) => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
+    params.set('room', room);
+    history.replaceState(null, '', location.pathname + '?' + params);
+  }
+  document.getElementById('room').textContent = room;
+
+  const $status = document.getElementById('status');
+  const $dot = document.getElementById('dot');
+  const $peers = document.getElementById('peers');
+  const $toast = document.getElementById('toast');
+
+  function toast(text) {
+    $toast.textContent = text;
+    $toast.classList.add('show');
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => $toast.classList.remove('show'), 1600);
+  }
+
+  document.getElementById('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(location.href); toast('Invite link copied'); }
+    catch { prompt('Copy this link and send it to your friend:', location.href); }
+  };
+
+  // ---------- Sync state ----------
+  const CONS_RE = /<construction[\s\S]*<\/construction>/;
+  let api = null;
+  let ws = null;
+  let applying = false;          // true while we apply a remote change (ignore our own listeners)
+  let lastConstruction = null;   // our serialization of the last synced construction
+  let pendingRemote = null;      // remote state that arrived before GeoGebra finished loading
+  let roomIsEmpty = false;       // server has no state yet for this room
+  let ignoreNextSync = false;    // skip the server's copy right after we push offline changes
+
+  function send(msg) {
+    if (ws && ws.readyState === 1) { ws.send(JSON.stringify(msg)); return true; }
+    return false;
+  }
+
+  // Objects can carry JavaScript scripts that GeoGebra would run in this page.
+  // Never accept those from other people (GeoGebraScript is left alone).
+  const JS_SCRIPT_RE = /<javascript\b[^>]*\/>|<javascript\b[\s\S]*?<\/javascript>/g;
+  const stripScripts = (xml) => xml.replace(JS_SCRIPT_RE, '');
+
+  // Settings that live outside the construction but should be shared
+  // (e.g. the Table of values range: from / to / step).
+  const SHARED_TAGS_RE = /<tableview\b[^>]*\/>|<tableview\b[\s\S]*?<\/tableview>|<spreadsheetCellFormat\b[^>]*\/>/g;
+  // Spreadsheet formatting (background colors, bold, alignment, borders) must sit inside <spreadsheetView>.
+  const CELLFMT_RE = /<spreadsheetCellFormat\b[^>]*\/>/g;
+
+  function splitXML(xml) {
+    const m = xml.match(CONS_RE);
+    if (!m) return { before: xml, cons: '', after: '' };
+    const i = m.index;
+    return { before: xml.slice(0, i), cons: m[0], after: xml.slice(i + m[0].length) };
+  }
+
+  // What we share: the construction (objects, spreadsheet and CAS cells, table columns)
+  // plus the shared settings above.
+  function getConstruction() {
+    const { before, cons, after } = splitXML(api.getXML());
+    const extras = ((before + after).match(SHARED_TAGS_RE) || []).join('');
+    return cons + extras;
+  }
+
+  // Put a shared state into this user's XML, keeping their own views and layout.
+  function mergeInto(mine, shared) {
+    const cons = (shared.match(CONS_RE) || [''])[0];
+    let extras = shared.replace(CONS_RE, '');
+    const cellFmt = (extras.match(CELLFMT_RE) || []).join('');
+    extras = extras.replace(CELLFMT_RE, '');
+    let { before, cons: myCons, after } = splitXML(mine);
+    before = before.replace(SHARED_TAGS_RE, '');
+    after = after.replace(SHARED_TAGS_RE, '');
+    let xml = before + (cons || myCons) + after;
+    if (cellFmt) {
+      if (xml.includes('</spreadsheetView>')) {
+        xml = xml.replace('</spreadsheetView>', () => cellFmt + '</spreadsheetView>');
+      } else if (/<spreadsheetView\b[^>]*\/>/.test(xml)) {
+        xml = xml.replace(/<spreadsheetView\b([^>]*)\/>/, (_, a) => `<spreadsheetView${a}>${cellFmt}</spreadsheetView>`);
+      } else {
+        extras = '<spreadsheetView>' + cellFmt + '</spreadsheetView>' + extras;
+      }
+    }
+    if (extras) {
+      xml = xml.includes('</geogebra>') ? xml.replace('</geogebra>', () => extras + '</geogebra>') : xml + extras;
+    }
+    return xml;
+  }
+
+  function isBlank(construction) {
+    return !/<element\b/.test(construction);
+  }
+
+  // Replace only the construction, keeping this user's own views, zoom and layout.
+  function applyConstruction(construction) {
+    if (!api || !construction) return;
+    construction = stripScripts(construction);
+    if (getConstruction() === construction) {
+      lastConstruction = construction;
+      return;
+    }
+    const mine = api.getXML();
+    let mode = 0;
+    try { mode = api.getMode(); } catch {}
+    applying = true;
+    try {
+      api.setXML(mergeInto(mine, construction));
+    } catch (e) {
+      console.error('Could not apply remote construction', e);
+    } finally {
+      lastConstruction = getConstruction();
+      setTimeout(() => { applying = false; }, 0);
+    }
+    try { api.setMode(mode); } catch {}
+  }
+
+  function applyLive(xml) {
+    if (!api || applying) return;
+    applying = true;
+    try { api.evalXML(stripScripts(xml)); } catch {} finally { applying = false; }
+  }
+
+  // Send the whole construction once an action is finished (debounced).
+  let syncTimer = null;
+  function scheduleSync(delay = 250) {
+    if (applying) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(flushSync, delay);
+  }
+
+  function flushSync(force = false) {
+    if (!api) return;
+    if (applying) { scheduleSync(); return; }
+    const c = getConstruction();
+    if (!force && c === lastConstruction) return;
+    // Only mark as synced if it really went out; otherwise it's sent after reconnecting.
+    if (send({ type: 'sync', construction: c })) lastConstruction = c;
+  }
+
+  function hasUnsentChanges() {
+    return api && lastConstruction !== null && getConstruction() !== lastConstruction;
+  }
+
+  // While dragging, stream the moved free objects so the other side sees motion live.
+  const liveDirty = new Set();
+  let liveTimer = null;
+  function queueLive(name) {
+    liveDirty.add(name);
+    if (liveTimer) return;
+    liveTimer = setTimeout(() => {
+      liveTimer = null;
+      const names = [...liveDirty];
+      liveDirty.clear();
+      for (const n of names) {
+        try {
+          if (api.exists(n)) send({ type: 'live', xml: api.getXML(n) });
+        } catch {}
+      }
+    }, 40);
+  }
+
+  function onAnyChange() { if (!applying) scheduleSync(); }
+
+  function onUpdate(name) {
+    if (applying) return;
+    try { if (api.isIndependent(name)) queueLive(name); } catch {}
+    scheduleSync();
+  }
+
+  // ---------- Connection ----------
+  function setOnline(on) {
+    $dot.classList.toggle('on', on);
+    $status.textContent = on ? 'Connected' : 'Reconnecting…';
+    if (!on) $peers.textContent = '';
+  }
+
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/?room=${encodeURIComponent(room)}`);
+    ws.onopen = () => setOnline(true);
+    ws.onclose = () => { setOnline(false); setTimeout(connect, 1500); };
+    ws.onerror = () => {};
+    ws.onmessage = (e) => {
+      let m;
+      try { m = JSON.parse(e.data); } catch { return; }
+      if (m.type === 'peers') {
+        $peers.textContent = m.count === 1 ? '· just you' : `· ${m.count} people here`;
+      } else if (m.type === 'welcome') {
+        roomIsEmpty = !m.hasState;
+        if (hasUnsentChanges()) {
+          // We edited while disconnected: keep our work and share it,
+          // and ignore the older room state the server is about to send.
+          ignoreNextSync = m.hasState;
+          flushSync(true);
+          toast('Your offline changes were shared');
+        } else if (roomIsEmpty && api && !isBlank(getConstruction())) {
+          // The server lost the room (e.g. restart) but we have work: share it.
+          flushSync(true);
+        }
+      } else if (m.type === 'sync') {
+        roomIsEmpty = false;
+        if (ignoreNextSync) { ignoreNextSync = false; return; }
+        if (api) applyConstruction(m.construction); else pendingRemote = m.construction;
+      } else if (m.type === 'live') {
+        applyLive(m.xml);
+      }
+    };
+  }
+
+  document.getElementById('push').onclick = () => {
+    if (!api) return;
+    flushSync(true);
+    toast('Your version was sent to everyone');
+  };
+
+  // ---------- GeoGebra applet ----------
+  const box = document.getElementById('ggb');
+  const size = () => ({ w: Math.max(300, box.clientWidth), h: Math.max(300, box.clientHeight) });
+
+  // 'suite' = the newer GeoGebra layout with Algebra / Tools / Table / Spreadsheet tabs.
+  // Add ?app=classic to the link to get the old Classic layout instead.
+  const appName = ['suite', 'classic', 'graphing', 'geometry', '3d', 'cas'].includes(params.get('app'))
+    ? params.get('app') : 'suite';
+
+  const params2 = {
+    appName,
+    width: size().w,
+    height: size().h,
+    showToolBar: true,
+    showAlgebraInput: true,
+    showMenuBar: true,
+    enableRightClick: true,
+    enableShiftDragZoom: true,
+    showResetIcon: false,
+    appletOnLoad: (a) => {
+      api = a || window.ggbApplet;
+      api.registerAddListener(onAnyChange);
+      api.registerRemoveListener(onAnyChange);
+      api.registerRenameListener(onAnyChange);
+      api.registerClearListener(onAnyChange);
+      api.registerUpdateListener(onUpdate);
+      // Fires when an action is completed (end of a drag, tool use, edit) — sync right away.
+      if (typeof api.registerStoreUndoListener === 'function') {
+        api.registerStoreUndoListener(() => { if (!applying) scheduleSync(30); });
+      }
+
+      if (pendingRemote) { applyConstruction(pendingRemote); pendingRemote = null; }
+      else lastConstruction = getConstruction();
+
+      // Safety net: some changes (table range, some style edits) fire no listener,
+      // so check for differences every 1.5 s.
+      setInterval(() => { if (!applying) flushSync(); }, 1500);
+
+      window.addEventListener('resize', () => {
+        const s = size();
+        try { api.setSize(s.w, s.h); } catch {}
+      });
+    }
+  };
+
+  new GGBApplet(params2, true).inject('ggb');
+  connect();
+
+  // Free hosts (e.g. Render) put the server to sleep after ~15 min without new requests,
+  // even with people connected. A small request every 4 min keeps it awake while the page is open.
+  setInterval(() => { fetch('/health', { cache: 'no-store' }).catch(() => {}); }, 4 * 60 * 1000);
+})();
+</script>
+</body>
+</html>

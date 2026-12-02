@@ -1,0 +1,15 @@
+{
+  "name": "geogebra-together",
+  "version": "1.0.0",
+  "description": "Real-time collaborative GeoGebra: share a room link and edit the same construction live.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
